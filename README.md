@@ -12,6 +12,19 @@ Python + HTML + **WebView2** 套壳的 Minecraft 启动器，界面仿 MC 风格
 > 需要 Windows 10/11、Python 3.10+、WebView2 运行时（Win11 自带；Win10 若缺失请装 Microsoft Edge WebView2 Runtime）。
 > 没有 pywebview 或 WebView2 时会自动退化为 Edge 应用窗口（同一内核），功能一致。
 
+### 单文件 EXE（免 Python 环境）
+
+Release 中的 `HyCraftLauncher.exe` 是 PyInstaller 打包的单文件版本，双击即可运行（Win10/11 x64，需要 WebView2 运行时）。
+自己重新打包：
+
+```
+双击 build_exe.bat
+或：py -3 -m PyInstaller --noconfirm --clean --onefile --windowed --name HyCraftLauncher ^
+      --add-data "web;web" --collect-all webview --collect-all clr_loader --collect-all pythonnet ^
+      --hidden-import clr --hidden-import hycraft.native_settings main.py
+产物：dist\HyCraftLauncher.exe
+```
+
 ---
 
 ## 1. 界面结构
@@ -64,6 +77,7 @@ Python + HTML + **WebView2** 套壳的 Minecraft 启动器，界面仿 MC 风格
 ```
 HyCraftLauncher/
 ├─ run.bat                 一键启动（自动装依赖）
+├─ build_exe.bat           一键打包单文件 EXE（PyInstaller）
 ├─ main.py                 入口：内置 HTTP 服务 + WebView2 窗口，失败自动降级浏览器
 ├─ requirements.txt        pywebview, requests
 ├─ selftest.py             后端自检（服务/API/版本扫描/启动命令构建）
