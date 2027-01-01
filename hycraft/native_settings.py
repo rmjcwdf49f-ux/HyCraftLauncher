@@ -144,7 +144,6 @@ class SettingsApp:
         self.section = "launch"
 
         root.title("设置 · HyCraft 启动器")
-        root.geometry("1000x680")
         root.minsize(880, 600)
         root.configure(bg=self.pal["bg"])
         self._center()
@@ -156,11 +155,13 @@ class SettingsApp:
 
     # ---------------- 外观
     def _center(self):
-        self.root.update_idletasks()
+        # 只计算一次居中位置并设置 geometry，不做 update_idletasks / 二次移动，打开更快且不会偏移
         w, h = 1000, 680
         sw = self.root.winfo_screenwidth()
         sh = self.root.winfo_screenheight()
-        self.root.geometry(f"{w}x{h}+{(sw - w) // 2}+{max(0, (sh - h) // 2 - 30)}")
+        x = max(0, (sw - w) // 2)
+        y = max(0, (sh - h) // 2)
+        self.root.geometry(f"{w}x{h}+{x}+{y}")
 
     def _dark_titlebar(self):
         try:
@@ -194,9 +195,10 @@ class SettingsApp:
         st.configure("Hy.Horizontal.TScale", background=p["card"], troughcolor=p["card2"],
                      bordercolor=p["card"], lightcolor=self.accent, darkcolor=self.accent,
                      sliderrelief="flat")
-        # 滚动条
+        # 滚动条（加宽，方便触屏拖动）
         st.configure("Hy.Vertical.TScrollbar", background=p["panel"], troughcolor=p["bg"],
-                     bordercolor=p["bg"], arrowcolor=p["sub"], gripcount=0, arrowsize=12)
+                     bordercolor=p["bg"], arrowcolor=p["sub"], gripcount=0, arrowsize=12,
+                     width=18)
 
     # ---------------- 布局
     def _build(self):
@@ -250,7 +252,8 @@ class SettingsApp:
         right.grid_rowconfigure(0, weight=1)
         right.grid_columnconfigure(0, weight=1)
 
-        self.canvas = tk.Canvas(right, bg=p["bg"], highlightthickness=0, bd=0)
+        self.canvas = tk.Canvas(right, bg=p["bg"], highlightthickness=0, bd=0,
+                                yscrollincrement=20)
         self.canvas.grid(row=0, column=0, sticky="nsew")
         vsb = ttk.Scrollbar(right, orient="vertical", command=self.canvas.yview,
                             style="Hy.Vertical.TScrollbar")
@@ -264,6 +267,12 @@ class SettingsApp:
         self.canvas.bind("<Configure>",
                          lambda e: self.canvas.itemconfigure(self.win, width=e.width))
         self.canvas.bind_all("<MouseWheel>", self._on_wheel)
+        # 触屏 / 鼠标按住拖动滚动（普通 Frame / Label 区域）
+        self._drag_last_y = None
+        self._drag_accum = 0
+        self.canvas.bind("<ButtonPress-1>", self._drag_start, add="+")
+        self.canvas.bind("<B1-Motion>", self._drag_move, add="+")
+        self.canvas.bind("<ButtonRelease-1>", self._drag_end, add="+")
 
         self.topbar = tk.Frame(right, bg=p["bg"])
         self.topbar.grid(row=0, column=0, sticky="new", padx=(34, 30), pady=(22, 0))
@@ -280,6 +289,43 @@ class SettingsApp:
             self.canvas.yview_scroll(int(-1 * (e.delta / 120)), "units")
         except Exception:
             pass
+
+    def _drag_start(self, e):
+        self._drag_last_y = e.y_root
+        self._drag_accum = 0
+
+    def _drag_end(self, _e=None):
+        self._drag_last_y = None
+        self._drag_accum = 0
+
+    def _drag_move(self, e):
+        if self._drag_last_y is None:
+            self._drag_last_y = e.y_root
+            return
+        dy = self._drag_last_y - e.y_root
+        self._drag_last_y = e.y_root
+        if not dy:
+            return
+        self._drag_accum += dy
+        steps = int(self._drag_accum / 20)
+        if steps:
+            self.canvas.yview_scroll(steps, "units")
+            self._drag_accum -= steps * 20
+
+    def _bind_touch_scroll(self, widget):
+        """给内容区的 Frame / Label 绑定按住拖动滚动，触屏手指滑动也能滚。"""
+        if getattr(widget, "_hy_button", False):
+            return
+        try:
+            cls = widget.winfo_class()
+        except Exception:
+            cls = ""
+        if cls in ("Frame", "Labelframe", "TFrame", "Label"):
+            widget.bind("<ButtonPress-1>", self._drag_start, add="+")
+            widget.bind("<B1-Motion>", self._drag_move, add="+")
+            widget.bind("<ButtonRelease-1>", self._drag_end, add="+")
+        for child in widget.winfo_children():
+            self._bind_touch_scroll(child)
 
     def _nav_hover(self, key, on):
         row, lb, bar, ico = self.nav_widgets[key]
@@ -328,6 +374,7 @@ class SettingsApp:
         }.get(key)
         if builder:
             builder()
+        self._bind_touch_scroll(self.content)
         self.canvas.yview_moveto(0)
 
     # ---------------- 通用控件
@@ -446,8 +493,9 @@ class SettingsApp:
         fg = "#ffffff" if primary or danger else p["text"]
         f = tk.Frame(parent, bg=bg, cursor="hand2",
                      highlightbackground=self.accent if ghost else bg, highlightthickness=1 if ghost else 0)
+        f._hy_button = True
         lb = tk.Label(f, text=text, bg=bg, fg=fg, font=(FONT, 9, "bold" if primary else "normal"),
-                      padx=12, pady=6)
+                      padx=14, pady=8)
         lb.pack()
         hover_bg = self._shade(bg, -12 if primary else 8)
 
@@ -547,6 +595,11 @@ class SettingsApp:
         b2 = self.card("游戏参数")
         self.entry_row(b2, "游戏参数", "gameArgsExtra", "例如 --demo / --server 之类的附加参数", width=52)
         self.entry_row(b2, "自动进入服务器", "serverToJoin", "格式 ip:port，留空则不自动进入", width=34)
+
+        b2b = self.card("退出世界后自动关闭游戏（仿网易版）",
+                        "仅当从版本详情的世界列表「直接启动世界」时生效；正常启动游戏进入主界面后再进入世界不受影响")
+        self.toggle_row(b2b, "退出世界后自动关闭游戏（保存完成后）", "exitWorldCloseGame",
+                        "直接启动世界后，检测到退出世界并等待存档保存完成，自动关闭游戏进程（仿网易版）；正常方式启动游戏不受影响")
 
         b3 = self.card("当前游戏目录")
         row = tk.Frame(b3, bg=self.pal["card"])

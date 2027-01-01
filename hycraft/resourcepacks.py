@@ -12,7 +12,7 @@ import requests
 
 from . import mcpath, versions
 
-UA = {"User-Agent": "HyCraftLauncher/1.1 (contact: local)"}
+UA = {"User-Agent": "HyCraftLauncher/1.2 (contact: local)"}
 
 MODRINTH_API = "https://api.modrinth.com"
 MCIM_BASE = "https://mod.mcimirror.top"

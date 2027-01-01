@@ -360,9 +360,11 @@ def _extract_decompiled_natives(vdir: Path, natives: Path,
 
 def build_command(root: Path, vid: str, cfg: Dict[str, Any], acc: Dict[str, Any],
                   java_path: str, vset: Optional[Dict[str, Any]] = None,
-                  log: Optional[Callable[[str], None]] = None) -> Tuple[List[str], Dict[str, Any]]:
+                  log: Optional[Callable[[str], None]] = None,
+                  launch_opts: Optional[Dict[str, Any]] = None) -> Tuple[List[str], Dict[str, Any]]:
     log = log or (lambda m: None)
     vset = vset or {}
+    launch_opts = launch_opts or {}
     root = Path(root)
     standalone_root = _is_standalone_root(root, vid)
     if standalone_root:
@@ -509,6 +511,39 @@ def build_command(root: Path, vid: str, cfg: Dict[str, Any], acc: Dict[str, Any]
     def sub(s: str) -> str:
         return s
 
+    # ---- 直接进入世界 / 服务器（Quick Play，1.20+；旧版本服务器回退 --server）
+    quick_world = str(launch_opts.get("world") or "").strip()
+    quick_server = str(launch_opts.get("server") or "").strip()
+    quick_mode = "singleplayer" if quick_world else ("multiplayer" if quick_server else "")
+    quick_supported = False
+    if quick_mode:
+        mc_ver = ""
+        try:
+            if standalone:
+                mc_ver = str(flat.get("_hycraftMcVersion") or "")
+            else:
+                mc_ver = str(versions.resolve_mc_version(root, vid) or "")
+        except Exception:
+            mc_ver = ""
+        if not mc_ver:
+            try:
+                mc_ver = str(flat.get("id") or flat.get("inheritsFrom") or vid)
+            except Exception:
+                mc_ver = str(vid)
+        mver = re.match(r"^(\d+)\.(\d+)", mc_ver.strip())
+        quick_supported = bool(mver and (int(mver.group(1)), int(mver.group(2))) >= (1, 20))
+        if quick_mode == "singleplayer" and not quick_supported:
+            raise ValueError(f"该版本（MC {mc_ver or '未知'}）不支持从启动器直接进入单人世界，需要 Minecraft 1.20 或更高版本；可正常启动后在游戏内打开世界")
+    quick_world_arg = quick_world if (quick_world and quick_supported) else ""
+    quick_server_arg = quick_server if (quick_server and quick_supported) else ""
+    quick_feature = bool(quick_world_arg or quick_server_arg)
+
+    features = {"is_demo_user": False, "has_custom_resolution": True,
+                "has_quick_plays_support": quick_feature,
+                "is_quick_play_singleplayer": bool(quick_world_arg),
+                "is_quick_play_multiplayer": bool(quick_server_arg),
+                "is_quick_play_realms": False}
+
     # ---- 变量表
     offline = acc.get("type") == "offline"
     token = "0" if offline else acc.get("accessToken", "0")
@@ -537,6 +572,9 @@ def build_command(root: Path, vid: str, cfg: Dict[str, Any], acc: Dict[str, Any]
         "natives_directory": natives_dir_value,
         "library_directory": str(root / "libraries"),
         "classpath_separator": ";",
+        "quickPlaySingleplayer": quick_world_arg,
+        "quickPlayMultiplayer": quick_server_arg,
+        "quickPlayRealms": "",
     }
 
     def fill(s: str) -> str:
@@ -644,12 +682,7 @@ def build_command(root: Path, vid: str, cfg: Dict[str, Any], acc: Dict[str, Any]
             if isinstance(item, str):
                 game_args.append(fill(item))
             elif isinstance(item, dict):
-                if mojang.rules_allow(item.get("rules"), {"is_demo_user": False,
-                                                         "has_custom_resolution": True,
-                                                         "has_quick_plays_support": False,
-                                                         "is_quick_play_singleplayer": False,
-                                                         "is_quick_play_multiplayer": False,
-                                                         "is_quick_play_realms": False}):
+                if mojang.rules_allow(item.get("rules"), features):
                     v = item.get("value")
                     if isinstance(v, list):
                         game_args.extend(fill(x) for x in v)
@@ -666,11 +699,23 @@ def build_command(root: Path, vid: str, cfg: Dict[str, Any], acc: Dict[str, Any]
     if fullscreen and "--fullscreen" not in game_args:
         game_args.append("--fullscreen")
 
+    # Quick Play 兜底：部分整合包/精简版本 json 没有写 quickPlay 参数模板
+    if quick_supported and quick_mode == "singleplayer" and "--quickPlaySingleplayer" not in game_args:
+        game_args += ["--quickPlaySingleplayer", quick_world_arg]
+    if quick_supported and quick_mode == "multiplayer" and "--quickPlayMultiplayer" not in game_args:
+        game_args += ["--quickPlayMultiplayer", quick_server_arg]
+
     extra = (vset.get("gameArgsExtra") or cfg.get("gameArgsExtra") or "").strip()
     if extra:
         game_args += shlex.split(extra, posix=False)
 
-    server = (vset.get("autoJoinServer") or cfg.get("serverToJoin") or "").strip()
+    if quick_mode == "multiplayer" and quick_supported:
+        server = ""
+    elif quick_mode == "singleplayer" and quick_supported:
+        server = ""
+    else:
+        server = (str(launch_opts.get("server") or "").strip()
+                  or vset.get("autoJoinServer") or cfg.get("serverToJoin") or "").strip()
     if server:
         if ":" in server:
             ip, port = server.rsplit(":", 1)
@@ -680,9 +725,6 @@ def build_command(root: Path, vid: str, cfg: Dict[str, Any], acc: Dict[str, Any]
             game_args += ["--server", server]
 
     # ---- JVM 参数：完整走一遍版本 json 的 arguments.jvm（含 --add-exports / natives 子目录 / logging 等）
-    features = {"is_demo_user": False, "has_custom_resolution": True,
-                "has_quick_plays_support": False, "is_quick_play_singleplayer": False,
-                "is_quick_play_multiplayer": False, "is_quick_play_realms": False}
 
     def expand(items):
         res: List[str] = []
@@ -752,7 +794,9 @@ def build_command(root: Path, vid: str, cfg: Dict[str, Any], acc: Dict[str, Any]
     info = {"memory": mem, "gameDir": str(game_dir), "java": java_path,
             "natives": natives_dir_value, "classpathCount": len(cp),
             "mainClass": flat["mainClass"], "width": width, "height": height,
-            "decompiled": standalone}
+            "decompiled": standalone,
+            "quickPlaySingleplayer": quick_world_arg,
+            "quickPlayMultiplayer": quick_server_arg}
     return cmd, info
 
 
@@ -795,7 +839,8 @@ def java_major_for_version(root: Path, vid: str) -> int:
 
 
 def build_full_command(cfg: Dict[str, Any], vid: str, log: Callable[[str], None],
-                       root: Optional[Path] = None) -> Tuple[List[str], Dict[str, Any], Dict[str, Any]]:
+                       root: Optional[Path] = None,
+                       launch_opts: Optional[Dict[str, Any]] = None) -> Tuple[List[str], Dict[str, Any], Dict[str, Any]]:
     root = Path(root) if root else mcpath.resolve_mc_folder(cfg)
     acc = accounts_mod.ensure_valid(accounts_mod.selected_account() or {})
     vset = versions.get_version_settings(cfg, vid)
@@ -841,15 +886,111 @@ def build_full_command(cfg: Dict[str, Any], vid: str, log: Callable[[str], None]
             log(f"已切换到支持外置登录代理的 Java {chosen['major']}：{chosen['path']}")
         else:
             log("警告：没有找到带 java.instrument 模块的 Java，将跳过外置登录代理启动")
-    cmd, info = build_command(root, vid, cfg, acc, chosen["path"], vset, log)
+    cmd, info = build_command(root, vid, cfg, acc, chosen["path"], vset, log, launch_opts=launch_opts)
     return cmd, info, acc
 
 
 # ------------------------------------------------------------------ 启动 Java 版
+class _DirectWorldExitWatcher:
+    """判断“从启动器直接进入单人世界”后退出世界何时可以安全关闭游戏。
+
+    MC 不同版本退出世界时的日志顺序不完全相同：
+    - 有的先输出 `Stopping singleplayer server` 再输出 `Stopping server` / `Saving players` / `Saving worlds`；
+    - 有的先输出 `Stopping server` / `Saving players`，最后才输出 `Stopping singleplayer server`。
+    旧实现只认退出信号之后出现的 `saving players`，一旦顺序反过来就会错过保存日志，
+    只能等满 5 秒超时，导致已经回到主菜单后还过几秒才关闭。
+    这里改为：任一退出信号触发后，跟踪保存日志与各维度 `Saving chunks for level`，
+    在最后一个维度开始保存后短暂等待即关闭；同时提供短兜底，不再干等 5 秒。
+    """
+
+    ALL_DIMS = ("overworld", "the_nether", "the_end")
+    EXIT_MARKERS = (
+        "stopping singleplayer server",
+        "stopped singleplayer server",
+        "singleplayer server stopped",
+        "stopping server",
+    )
+    SAVE_MARKERS = (
+        "saving players",
+        "saving worlds",
+        "saving chunks for level",
+        "saving chunks",
+        "saved the game",
+        "all dimensions are saved",
+        "chunks are saved",
+        "saved and quit",
+    )
+    SAVE_DONE_MARKERS = (
+        "all dimensions are saved",
+        "all chunks are saved",
+        "chunks are saved",
+        "saved the game",
+        "saved and quit",
+    )
+
+    def __init__(self) -> None:
+        self.signaled = False
+        self.exit_time = 0.0
+        self.last_save = 0.0
+        self.save_seen = False
+        self.save_done = False
+        self.dims = set()
+
+    def feed(self, line: str, now: float) -> bool:
+        """输入一行游戏日志；第一次检测到退出世界信号时返回 True。"""
+        low = (line or "").lower()
+        if not self.signaled:
+            if any(m in low for m in self.EXIT_MARKERS):
+                self.signaled = True
+                self.exit_time = now
+                self.last_save = now
+                self.dims.clear()
+                self.save_seen = False
+                self.save_done = False
+                return True
+            return False
+
+        if any(m in low for m in self.SAVE_MARKERS):
+            self.save_seen = True
+            self.last_save = now
+        if "saving chunks for level" in low:
+            for d in self.ALL_DIMS:
+                if f"/minecraft:{d}" in low:
+                    self.dims.add(d)
+        if any(m in low for m in self.SAVE_DONE_MARKERS):
+            self.save_seen = True
+            self.save_done = True
+            self.last_save = now
+        return False
+
+    def should_close(self, now: float) -> bool:
+        if not self.signaled:
+            return False
+        elapsed = now - self.exit_time
+        quiet = now - self.last_save
+        # 出现明确的“保存完成”日志：稍等落盘后关闭
+        if self.save_done and quiet >= 0.12:
+            return True
+        # 原版世界会依次保存主世界 / 末地 / 下界；全部维度都开始保存后，等最后一条日志静默片刻再关
+        if self.dims.issuperset(self.ALL_DIMS) and quiet >= 0.18:
+            return True
+        # 没有任何保存日志（某些版本不输出）：短暂等待后兜底关闭
+        if not self.save_seen and elapsed >= 0.55:
+            return True
+        # 有保存日志但版本没有输出三维度信息（整合包/旧版本）：静默 2 秒后关闭，避免干等很久
+        if self.save_seen and quiet >= 2.0:
+            return True
+        # 最终兜底
+        if elapsed >= 10.0:
+            return True
+        return False
+
+
 def launch_java(cfg: Dict[str, Any], vid: str,
                 on_log: Optional[Callable[[str], None]] = None,
                 on_exit: Optional[Callable[[int], None]] = None,
-                root: Optional[Path] = None) -> Dict[str, Any]:
+                root: Optional[Path] = None,
+                launch_opts: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     logs: List[str] = []
     lock = threading.Lock()
 
@@ -868,10 +1009,14 @@ def launch_java(cfg: Dict[str, Any], vid: str,
         mojang.repair_for_launch(root, flat, cfg.get("downloadSource", "official"),
                                  int(cfg.get("downloadThreads") or 16),
                                  say=log)
-    cmd, info, acc = build_full_command(cfg, vid, log, root=root)
+    cmd, info, acc = build_full_command(cfg, vid, log, root=root, launch_opts=launch_opts)
     log(f"账户：{acc.get('name')}（{acc.get('type')}）")
     log(f"分配内存：{info['memory']} MB，Java：{info['java']}")
     log(f"游戏目录：{info['gameDir']}")
+    if info.get("quickPlaySingleplayer"):
+        log(f"直接进入单人世界：{info['quickPlaySingleplayer']}")
+    elif info.get("quickPlayMultiplayer"):
+        log(f"直接连接服务器：{info['quickPlayMultiplayer']}")
     log("启动命令：" + " ".join(f'"{c}"' if " " in c else c for c in cmd[:12]) + " …")
 
     safe_vid = re.sub(r'[\\/:*?"<>|\s]+', "_", str(vid or "version")).strip("._") or "version"
@@ -892,6 +1037,41 @@ def launch_java(cfg: Dict[str, Any], vid: str,
         raise ValueError(f"无法启动 Java：{e}")
 
     def pump():
+        # 仿网易版：仅当本次是从版本详情「直接启动单人世界」时，退出世界并保存完成后自动关闭游戏。
+        # 直接进入多人服务器不自动关闭（断线后停留在主菜单，由玩家自行退出）；普通启动也不受影响。
+        direct_world = bool((launch_opts or {}).get("world"))
+        auto_close = bool(cfg.get("exitWorldCloseGame", False)) and direct_world
+        watcher = _DirectWorldExitWatcher()
+        close_started = threading.Event()
+
+        def schedule_auto_close():
+            if close_started.is_set():
+                return
+            close_started.set()
+            log("检测到已退出直接启动的世界，等待存档保存完成后自动关闭游戏（仿网易版）…")
+
+            def closer():
+                # 轮询保存进度：在最后一个维度开始保存并短暂静默后立刻关闭，
+                # 避免等超时后游戏已经回到主菜单才退出。
+                while proc.poll() is None:
+                    if watcher.should_close(time.monotonic()):
+                        log("存档已保存，正在自动关闭游戏进程（仿网易版）…")
+                        try:
+                            if os.name == "nt":
+                                subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                                               capture_output=True, creationflags=0x08000000)
+                            else:
+                                proc.terminate()
+                        except Exception:
+                            try:
+                                proc.terminate()
+                            except Exception:
+                                pass
+                        return
+                    time.sleep(0.05)
+
+            threading.Thread(target=closer, daemon=True).start()
+
         try:
             for line in proc.stdout:  # type: ignore[union-attr]
                 f.write(line)
@@ -899,6 +1079,10 @@ def launch_java(cfg: Dict[str, Any], vid: str,
                 s = line.rstrip()
                 if s:
                     log(s)
+                if not auto_close:
+                    continue
+                if watcher.feed(s, time.monotonic()):
+                    schedule_auto_close()
         except Exception:
             pass
         code = proc.wait()

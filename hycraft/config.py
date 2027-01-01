@@ -15,7 +15,7 @@ from typing import Any, Dict
 
 APP_NAME = "HyCraftLauncher"
 APP_DISPLAY = "HyCraft 启动器"
-APP_VERSION = "1.1"
+APP_VERSION = "1.2"
 
 _lock = threading.RLock()
 
@@ -60,6 +60,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "showGameLog": True,
     "checkAssets": True,           # 启动前补全资源文件
     "serverToJoin": "",            # 自动进入服务器 ip:port
+    "exitWorldCloseGame": False,   # 从版本详情直接启动世界时，退出世界并保存完成后自动关闭游戏（仿网易版）
 
     # ---------------- 下载
     "downloadSource": "official",  # official / bmclapi / mirror

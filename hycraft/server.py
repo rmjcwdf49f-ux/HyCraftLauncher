@@ -16,7 +16,7 @@ from typing import Any, Callable, Dict, Optional
 from urllib.parse import urlparse
 
 from . import accounts as acc_mod
-from . import config, launch, mcpath, mojang, mods as mods_mod, resourcepacks as rp_mod, shaders as sh_mod, versions
+from . import config, launch, mcdata, mcpath, mojang, mods as mods_mod, resourcepacks as rp_mod, shaders as sh_mod, versions
 from .tasks import TASKS
 
 def _resource_root() -> Path:
@@ -33,6 +33,8 @@ SERVER_URL = ""
 EMBEDDED_OPENER: Optional[Callable[[str, str], bool]] = None
 BROWSER_OPENER: Optional[Callable[[str], None]] = None
 DEVTOOLS_OPENER: Optional[Callable[[], bool]] = None
+EGG_OPENER: Optional[Callable[[], Dict[str, Any]]] = None
+EGG_STOPPER: Optional[Callable[[], None]] = None
 LINKS: Dict[str, tuple] = {
     "website": ("https://huyxa.pages.dev/", "HyCraft 官网"),
     "github": ("https://github.com/rmjcwdf49f-ux/HyCraftLauncher", "HyCraftLauncher · GitHub"),
@@ -41,28 +43,97 @@ LINKS: Dict[str, tuple] = {
 
 def configure_window_hooks(embedded: Optional[Callable[[str, str], bool]] = None,
                            browser: Optional[Callable[[str], None]] = None,
-                           devtools: Optional[Callable[[], bool]] = None) -> None:
-    global EMBEDDED_OPENER, BROWSER_OPENER, DEVTOOLS_OPENER
+                           devtools: Optional[Callable[[], bool]] = None,
+                           egg: Optional[Callable[[], Dict[str, Any]]] = None,
+                           egg_stop: Optional[Callable[[], None]] = None) -> None:
+    global EMBEDDED_OPENER, BROWSER_OPENER, DEVTOOLS_OPENER, EGG_OPENER, EGG_STOPPER
     if embedded is not None:
         EMBEDDED_OPENER = embedded
     if browser is not None:
         BROWSER_OPENER = browser
     if devtools is not None:
         DEVTOOLS_OPENER = devtools
+    if egg is not None:
+        EGG_OPENER = egg
+    if egg_stop is not None:
+        EGG_STOPPER = egg_stop
 
 
+# 多开：每个启动实例独立保存 PID / 日志 / 状态；同一版本也可以同时启动多个实例
+LAUNCH_INSTANCES: Dict[int, Dict[str, Any]] = {}
+_launch_seq = 0
+_launch_lock = threading.RLock()
+_CLOSE_SCHEDULED = False
+
+# 兼容旧代码/旧状态字段：保留一个聚合字典
 LAUNCH_STATE: Dict[str, Any] = {
     "running": False, "version": "", "pid": 0, "startedAt": 0, "logs": [],
     "logFile": "", "account": "", "error": "", "exitCode": None,
 }
-_launch_lock = threading.Lock()
 
 
-def _log_launch(msg: str) -> None:
+def _public_instance(inst: Dict[str, Any], with_logs: bool = False) -> Dict[str, Any]:
+    d = {
+        "iid": inst.get("iid", 0),
+        "version": inst.get("version", ""),
+        "root": inst.get("root", ""),
+        "key": inst.get("key", ""),
+        "running": bool(inst.get("running")),
+        "status": inst.get("status", ""),
+        "pid": inst.get("pid", 0),
+        "startedAt": inst.get("startedAt", 0),
+        "endedAt": inst.get("endedAt", 0),
+        "logFile": inst.get("logFile", ""),
+        "account": inst.get("account", ""),
+        "error": inst.get("error", ""),
+        "exitCode": inst.get("exitCode"),
+        "world": inst.get("world", ""),
+        "server": inst.get("server", ""),
+    }
+    if with_logs:
+        d["logs"] = list(inst.get("logs") or [])[-300:]
+    return d
+
+
+def _launch_snapshot(iid: Optional[int] = None, with_logs: bool = False) -> Dict[str, Any]:
     with _launch_lock:
-        LAUNCH_STATE["logs"].append(msg)
-        if len(LAUNCH_STATE["logs"]) > 600:
-            del LAUNCH_STATE["logs"][:200]
+        insts = list(LAUNCH_INSTANCES.values())
+        running = [x for x in insts if x.get("running")]
+        target = None
+        if iid is not None:
+            try:
+                target = LAUNCH_INSTANCES.get(int(iid))
+            except Exception:
+                target = None
+        if target is None:
+            target = running[-1] if running else (insts[-1] if insts else None)
+        snap: Dict[str, Any] = {
+            "running": bool(running),
+            "count": len(running),
+            "iid": target.get("iid", 0) if target else 0,
+            "version": target.get("version", "") if target else "",
+            "pid": target.get("pid", 0) if target else 0,
+            "startedAt": target.get("startedAt", 0) if target else 0,
+            "logFile": target.get("logFile", "") if target else "",
+            "account": target.get("account", "") if target else "",
+            "error": target.get("error", "") if target else "",
+            "exitCode": target.get("exitCode") if target else None,
+            "instances": [_public_instance(x, with_logs=False) for x in insts],
+        }
+        if with_logs:
+            snap["logs"] = list(target.get("logs") or [])[-300:] if target else []
+        return snap
+
+
+def _log_launch(msg: str, iid: Optional[int] = None) -> None:
+    with _launch_lock:
+        inst = LAUNCH_INSTANCES.get(int(iid)) if iid is not None else None
+        if inst is None and LAUNCH_INSTANCES:
+            inst = list(LAUNCH_INSTANCES.values())[-1]
+        if inst is not None:
+            inst["logs"].append(msg)
+            if len(inst["logs"]) > 600:
+                del inst["logs"][:200]
 
 
 # ------------------------------------------------------------------ 工具
@@ -183,43 +254,85 @@ def build_state() -> Dict[str, Any]:
         "javas": javas,
         "ram": launch.total_ram_mb(),
         "bedrock": launch.detect_bedrock_state(),
-        "launch": {k: v for k, v in LAUNCH_STATE.items() if k != "logs"},
+        "launch": _launch_snapshot(with_logs=False),
         "themes": config.theme_meta(),
         "xmsClientIdSet": bool(cfg.get("msClientId")),
     }
 
 
-def launch_java_async(vid: str, root: Optional[str] = None) -> Dict[str, Any]:
+def launch_java_async(vid: str, root: Optional[str] = None,
+                      opts: Optional[Dict[str, Any]] = None,
+                      key: Optional[str] = None) -> Dict[str, Any]:
+    global _launch_seq, _CLOSE_SCHEDULED
+    if not vid:
+        raise ValueError("请先选择一个版本")
     cfg = config.load_config()
+    try:
+        root_path = Path(root) if root and Path(root).is_dir() else mcpath.resolve_mc_folder(cfg)
+    except Exception:
+        root_path = mcpath.resolve_mc_folder(cfg)
+    norm_root = mcpath.normalize_root(str(root_path))
+    opts = dict(opts or {})
+    iid = 0
     with _launch_lock:
-        if LAUNCH_STATE["running"]:
-            raise ValueError("游戏已经在运行了")
-        LAUNCH_STATE.update({"running": True, "version": vid, "pid": 0, "startedAt": time.time(),
-                             "logs": [], "logFile": "", "error": "", "exitCode": None})
-    _log_launch(f"准备启动 {vid} …")
+        _launch_seq += 1
+        iid = _launch_seq
+        inst = {
+            "iid": iid, "version": vid, "root": norm_root,
+            "key": key or f"{norm_root}|{vid}",
+            "running": True, "status": "starting", "pid": 0,
+            "startedAt": time.time(), "endedAt": 0,
+            "logs": [], "logFile": "", "account": "", "error": "", "exitCode": None,
+            "world": str(opts.get("world") or ""), "server": str(opts.get("server") or ""),
+        }
+        LAUNCH_INSTANCES[iid] = inst
+        # 清理过旧已结束实例，避免无限增长
+        ended = [x for x in LAUNCH_INSTANCES.values() if not x.get("running")]
+        if len(ended) > 12:
+            for old in ended[:len(ended) - 12]:
+                LAUNCH_INSTANCES.pop(old.get("iid"), None)
+    target_label = f"{vid}（直接进入世界 {opts.get('world')}）" if opts.get("world") else (
+        f"{vid}（连接服务器 {opts.get('server')}）" if opts.get("server") else vid)
+    _log_launch(f"准备启动 {target_label} …", iid)
 
     def on_exit(code: int):
         with _launch_lock:
-            LAUNCH_STATE["running"] = False
-            LAUNCH_STATE["exitCode"] = code
+            if iid in LAUNCH_INSTANCES:
+                LAUNCH_INSTANCES[iid]["running"] = False
+                LAUNCH_INSTANCES[iid]["exitCode"] = code
+                if LAUNCH_INSTANCES[iid].get("status") != "error":
+                    LAUNCH_INSTANCES[iid]["status"] = "exited"
+                LAUNCH_INSTANCES[iid]["endedAt"] = time.time()
 
     def runner():
+        global _CLOSE_SCHEDULED
         try:
-            res = launch.launch_java(cfg, vid, on_log=_log_launch, on_exit=on_exit, root=root)
+            res = launch.launch_java(cfg, vid, on_log=lambda m: _log_launch(m, iid),
+                                     on_exit=on_exit, root=root_path, launch_opts=opts)
             with _launch_lock:
-                LAUNCH_STATE["pid"] = res.get("pid", 0)
-                LAUNCH_STATE["logFile"] = res.get("logFile", "")
-                LAUNCH_STATE["account"] = res.get("account", "")
-            if cfg.get("closeAfterLaunch"):
+                if iid in LAUNCH_INSTANCES:
+                    etc = LAUNCH_INSTANCES[iid]
+                    etc["pid"] = res.get("pid", 0)
+                    etc["logFile"] = res.get("logFile", "")
+                    etc["account"] = res.get("account", "")
+                    if etc.get("running"):
+                        etc["status"] = "running"
+            if cfg.get("closeAfterLaunch") and not _CLOSE_SCHEDULED:
+                _CLOSE_SCHEDULED = True
                 threading.Timer(2.5, lambda: os._exit(0)).start()
         except Exception as e:  # noqa: BLE001
             with _launch_lock:
-                LAUNCH_STATE["running"] = False
-                LAUNCH_STATE["error"] = str(e)
-            _log_launch(f"启动失败：{e}")
+                if iid in LAUNCH_INSTANCES:
+                    etc = LAUNCH_INSTANCES[iid]
+                    etc["running"] = False
+                    etc["status"] = "error"
+                    etc["error"] = str(e)
+                    etc["endedAt"] = time.time()
+            _log_launch(f"启动失败：{e}", iid)
 
     threading.Thread(target=runner, daemon=True).start()
-    return {"ok": True}
+    return {"ok": True, "iid": iid, "version": vid, "root": norm_root,
+            "key": key or f"{norm_root}|{vid}"}
 
 
 # ------------------------------------------------------------------ 处理表
@@ -539,24 +652,79 @@ def h_version_settings(p):
     return {"ok": True, "settings": versions.get_version_settings(cfg, vid)}
 
 
+def _version_game_dir_for(p: Dict[str, Any], cfg: Dict[str, Any]) -> Path:
+    root = _root_from(p, cfg)
+    vid = str(p.get("id") or "")
+    if not vid or vid == "__bedrock__":
+        raise ValueError("请选择 Java 版版本")
+    return rp_mod.game_dir(root, vid, cfg)
+
+
+def h_version_data(p):
+    cfg = config.load_config()
+    try:
+        gd = _version_game_dir_for(p, cfg)
+    except Exception:
+        return {"ok": True, "gameDir": "", "worlds": [], "servers": []}
+    return {
+        "ok": True,
+        "gameDir": str(gd),
+        "worlds": mcdata.list_worlds(gd),
+        "servers": mcdata.list_servers(gd),
+    }
+
+
+def h_server_add(p):
+    cfg = config.load_config()
+    gd = _version_game_dir_for(p, cfg)
+    res = mcdata.add_server(gd, p.get("name", ""), p.get("address", ""))
+    return {"ok": True, **res, "gameDir": str(gd)}
+
+
 def h_launch_java(p):
-    return launch_java_async(p.get("id"), p.get("root"))
+    opts: Dict[str, Any] = {}
+    if p.get("world"):
+        opts["world"] = str(p.get("world")).strip()
+    if p.get("server"):
+        opts["server"] = str(p.get("server")).strip()
+    return launch_java_async(p.get("id"), p.get("root"), opts=opts, key=p.get("key"))
 
 
 def h_launch_status(p):
-    with _launch_lock:
-        return {"ok": True, **{k: v for k, v in LAUNCH_STATE.items()},
-                "logs": LAUNCH_STATE["logs"][-300:]}
+    iid = p.get("iid")
+    try:
+        iid = int(iid) if iid not in (None, "") else None
+    except Exception:
+        iid = None
+    return {"ok": True, **_launch_snapshot(iid=iid, with_logs=True)}
 
 
 def h_launch_stop(p):
-    pid = LAUNCH_STATE.get("pid")
-    if not LAUNCH_STATE.get("running") or not pid:
-        return {"ok": False, "error": "没有正在运行的游戏"}
+    iid = p.get("iid")
+    inst = None
+    with _launch_lock:
+        if iid not in (None, ""):
+            try:
+                inst = LAUNCH_INSTANCES.get(int(iid))
+            except Exception:
+                inst = None
+            if inst is not None and not inst.get("running"):
+                inst = None
+        else:
+            for x in reversed(list(LAUNCH_INSTANCES.values())):
+                if x.get("running"):
+                    inst = x
+                    break
+        if inst is None:
+            raise ValueError("没有正在运行的游戏")
+        pid = inst.get("pid")
+        target_iid = inst.get("iid")
+    if not pid:
+        raise ValueError("游戏正在准备启动，尚无可结束的进程")
     try:
         subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True,
                        creationflags=0x08000000)
-        return {"ok": True}
+        return {"ok": True, "iid": target_iid, "pid": pid}
     except Exception as e:  # noqa: BLE001
         raise ValueError(str(e))
 
@@ -977,8 +1145,37 @@ def h_app_devtools(p):
     return {"ok": True, "opened": True}
 
 
+def h_app_egg_start(p):
+    """启动彩蛋的原生桌面特效：整个桌面反色 + 应用窗口抖动 + 屏幕上下颠倒。"""
+    if EGG_OPENER is None:
+        raise ValueError("当前环境不支持桌面彩蛋特效（请使用 WebView2 窗口模式运行）")
+    try:
+        res = EGG_OPENER() or {}
+    except Exception as e:  # noqa: BLE001
+        raise ValueError(f"启动桌面彩蛋特效失败：{e}")
+    if not res.get("ok"):
+        raise ValueError("桌面彩蛋特效不可用")
+    return {
+        "ok": True,
+        "invert": bool(res.get("invert")),
+        "shake": bool(res.get("shake")),
+        "flip": bool(res.get("flip")),
+    }
+
+
+def h_app_egg_stop(p):
+    if EGG_STOPPER is not None:
+        try:
+            EGG_STOPPER()
+        except Exception:
+            pass
+    return {"ok": True}
+
+
 def h_clear_logs(p):
-    LAUNCH_STATE["logs"] = []
+    with _launch_lock:
+        for inst in LAUNCH_INSTANCES.values():
+            inst["logs"] = []
     return {"ok": True}
 
 
@@ -994,6 +1191,8 @@ HANDLERS: Dict[str, Callable[[Dict[str, Any]], Dict[str, Any]]] = {
     "folder.remove": h_folder_remove,
     "version.delete": h_version_delete,
     "version.settings": h_version_settings,
+    "version.data": h_version_data,
+    "server.add": h_server_add,
     "launch.java": h_launch_java,
     "launch.status": h_launch_status,
     "launch.stop": h_launch_stop,
@@ -1029,12 +1228,14 @@ HANDLERS: Dict[str, Callable[[Dict[str, Any]], Dict[str, Any]]] = {
     "link.open": h_link_open,
     "app.open_browser": h_app_open_browser,
     "app.devtools": h_app_devtools,
+    "app.egg_start": h_app_egg_start,
+    "app.egg_stop": h_app_egg_stop,
     "logs.clear": h_clear_logs,
 }
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "HyCraft/1.1"
+    server_version = "HyCraft/1.2"
     protocol_version = "HTTP/1.1"
 
     def log_message(self, fmt, *args):  # 静音访问日志
