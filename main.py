@@ -26,7 +26,7 @@ if sys.stderr is None:
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
 
-from hycraft import config, server  # noqa: E402
+from hycraft import config, server, desktop_fx  # noqa: E402
 
 APP_ID = "HyCraftLauncher.Desktop.1"
 
@@ -36,6 +36,21 @@ _WEB_WINDOWS: list = []
 _TITLEBAR_STARTED = False
 _SIZE_TIMER = None
 _LAST_SIZE = (0, 0)
+_EGG_FX = desktop_fx.EasterEggEffects(
+    lambda: _window_hwnd(_WEB_WINDOWS[0]) if _WEB_WINDOWS else 0
+)
+
+
+def _start_easter_egg_fx() -> dict:
+    hwnd = _window_hwnd(_WEB_WINDOWS[0]) if _WEB_WINDOWS else 0
+    return _EGG_FX.start(hwnd)
+
+
+def _stop_easter_egg_fx() -> None:
+    try:
+        _EGG_FX.stop()
+    except Exception:
+        pass
 
 
 def _winapi() -> dict:
@@ -69,15 +84,6 @@ def _winapi() -> dict:
     return _API
 
 
-def _is_dark_appearance(cfg: dict) -> bool:
-    mode = str(cfg.get("appearance") or "system").lower()
-    if mode == "dark":
-        return True
-    if mode == "light":
-        return False
-    return _is_system_dark()
-
-
 def _is_system_dark() -> bool:
     """Windows 系统当前是否为深色应用模式（用于内嵌网页窗口的默认标题栏）。"""
     try:
@@ -98,8 +104,9 @@ def _colorref(hex_color: str) -> int:
     return r | (g << 8) | (b << 16)
 
 
-def _apply_titlebar(hwnd: int, dark: bool, refresh: bool = False) -> None:
-    """按启动器外观设置强制设置 DWM 标题栏（深色/浅色 + 标题栏配色）。"""
+def _apply_titlebar(hwnd: int, dark: bool, refresh: bool = False,
+                    colors: tuple = None) -> None:
+    """按指定深/浅模式与配色设置 DWM 标题栏（支持自定义颜色时直接着色）。"""
     api = _winapi()
     if not api or api.get("failed"):
         return
@@ -112,9 +119,11 @@ def _apply_titlebar(hwnd: int, dark: bool, refresh: bool = False) -> None:
         v38 = c_int(2 if dark else 1)  # 与 pywebview 新版使用的属性保持一致
         dwm(c_void_p(hwnd), 38, byref(v38), 4)
 
-        # Windows 11：直接指定标题栏/文字/边框颜色，避免首帧半黑或恢复后变回系统色
-        if dark:
-            # 启动器窗口统一使用纯黑标题栏（配合深色边框与浅色文字）
+        # Windows 11：直接指定标题栏/文字/边框颜色；Windows 10 会自动忽略不支持的属性，
+        # 仍通过上面的沉浸式深/浅色标题栏生效。
+        if colors:
+            caption, text_c, border = colors
+        elif dark:
             caption, text_c, border = "#07080b", "#f2f5fa", "#1d222c"
         else:
             caption, text_c, border = "#edf3fb", "#16202f", "#d3ddee"
@@ -128,6 +137,12 @@ def _apply_titlebar(hwnd: int, dark: bool, refresh: bool = False) -> None:
             api["redraw"](c_void_p(hwnd), None, None, 0x1 | 0x4 | 0x100 | 0x400)
     except Exception:
         pass
+
+
+def _apply_main_titlebar(hwnd: int, refresh: bool = False) -> None:
+    """启动器主窗口固定使用黑色标题栏（原始外观）。"""
+    _apply_titlebar(hwnd, True, refresh=refresh,
+                    colors=("#07080b", "#f2f5fa", "#1d222c"))
 
 
 def _window_hwnd(win) -> int:
@@ -170,13 +185,13 @@ def _apply_default_titlebar(hwnd: int, refresh: bool = False) -> None:
 
 
 def _style_window_now(win, refresh: bool = True) -> None:
-    """主窗口固定黑色标题栏；官网/GitHub 等内嵌子窗口保持系统默认（非黑色）标题栏。"""
+    """主窗口固定黑色标题栏；官网/GitHub 等内嵌子窗口保持系统默认标题栏。"""
     hwnd = _window_hwnd(win)
     if not hwnd:
         return
     is_main = bool(_WEB_WINDOWS) and win is _WEB_WINDOWS[0]
     if is_main:
-        _apply_titlebar(hwnd, True, refresh=refresh)
+        _apply_main_titlebar(hwnd, refresh=refresh)
     else:
         _apply_default_titlebar(hwnd, refresh=refresh)
 
@@ -283,13 +298,12 @@ def _bind_titlebar_events(win) -> None:
 
 
 def _titlebar_loop() -> None:
-    """持续维护启动器主窗口的黑色标题栏（最小化恢复/系统切主题后会重设）；内嵌网页窗口不强制黑色。"""
+    """持续维护启动器主窗口的黑色标题栏；内嵌网页窗口保持系统默认标题栏。"""
     import time as _t
 
     tracked: dict = {}
     while True:
-        _t.sleep(0.35)
-        dark = True  # 仅启动器主窗口固定黑色标题栏
+        _t.sleep(0.4)
         api = _winapi()
         if not api or api.get("failed"):
             continue
@@ -309,10 +323,10 @@ def _titlebar_loop() -> None:
             st = tracked.get(hwnd)
             if st is None:
                 if not iconic:
-                    _apply_titlebar(hwnd, dark, refresh=True)
-                tracked[hwnd] = {"dark": dark, "iconic": iconic, "n": 1, "t": now}
+                    _apply_main_titlebar(hwnd, refresh=True)
+                tracked[hwnd] = {"iconic": iconic, "n": 1, "t": now}
                 continue
-            # 读取当前 DWM 属性，检测是否被系统 / pywebview 的 SystemEvents 处理器改回
+            # 读取当前 DWM 属性，检测是否被系统 / pywebview 的 SystemEvents 处理器改回浅色
             actual = -1
             try:
                 c_int = api["c_int"]
@@ -321,20 +335,19 @@ def _titlebar_loop() -> None:
                     actual = cur.value
             except Exception:
                 pass
-            changed = st["dark"] != dark
-            restored = st["iconic"] and not iconic
-            override = actual not in (-1, 1 if dark else 0)
-            if changed or restored or override:
-                _apply_titlebar(hwnd, dark, refresh=True)
-                st.update(dark=dark, iconic=iconic, n=1, t=now)
+            restored = bool(st["iconic"]) and not iconic
+            override = actual not in (-1, 1)
+            if restored or override:
+                _apply_main_titlebar(hwnd, refresh=True)
+                st.update(iconic=iconic, n=1, t=now)
                 continue
             # 启动后短时间内多刷两次，修复首帧标题栏绘制异常
             if not iconic and st["n"] < 3 and now - st["t"] > 0.45:
-                _apply_titlebar(hwnd, dark, refresh=(st["n"] == 1))
+                _apply_main_titlebar(hwnd, refresh=(st["n"] == 1))
                 st.update(iconic=iconic, n=st["n"] + 1, t=now)
             elif not iconic and now - st["t"] > 3.0:
-                # 长时间未变化也静默重设，防止 DWM 恢复成系统默认样式
-                _apply_titlebar(hwnd, dark, refresh=False)
+                # 长时间未变化也静默重设，防止恢复成系统默认样式
+                _apply_main_titlebar(hwnd, refresh=False)
                 st["t"] = now
             st["iconic"] = iconic
 
@@ -467,8 +480,9 @@ def _open_embedded_window(url: str, title: str) -> bool:
     try:
         import webview  # type: ignore
 
+        ex, ey = _centered_window_pos(1120, 760)
         win = webview.create_window(
-            title, url, width=1120, height=760, min_size=(720, 520),
+            title, url, width=1120, height=760, x=ex, y=ey, min_size=(720, 520),
             background_color="#ffffff", text_select=True, zoomable=True,
         )
         if win is None:
@@ -488,6 +502,26 @@ def _open_embedded_window(url: str, title: str) -> bool:
         return False
 
 
+def _centered_window_pos(w: int, h: int) -> tuple:
+    """一次性计算主屏工作区居中坐标，避免 WebView2 首次显示落在屏幕右下角。"""
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class RECT(ctypes.Structure):
+            _fields_ = [("left", wintypes.LONG), ("top", wintypes.LONG),
+                        ("right", wintypes.LONG), ("bottom", wintypes.LONG)]
+
+        rc = RECT()
+        if ctypes.windll.user32.SystemParametersInfoW(0x0030, 0, ctypes.byref(rc), 0):
+            sw = max(1, rc.right - rc.left)
+            sh = max(1, rc.bottom - rc.top)
+            return rc.left + max(0, (sw - w) // 2), rc.top + max(0, (sh - h) // 2)
+    except Exception:
+        pass
+    return 100, 80
+
+
 def run_webview(url: str, w: int, h: int) -> bool:
     try:
         import webview  # type: ignore
@@ -501,16 +535,22 @@ def run_webview(url: str, w: int, h: int) -> bool:
     except Exception:
         pass
     try:
+        x, y = _centered_window_pos(w, h)
         window = webview.create_window(
             "HyCraft 启动器", url,
-            width=w, height=h, min_size=(1120, 700),
+            width=w, height=h, x=x, y=y, min_size=(1120, 700),
             background_color="#11131a", text_select=False, confirm_close=False,
         )
         _WEB_WINDOWS.append(window)
         _bind_titlebar_events(window)
         _bind_window_size_events(window)
+        try:
+            window.events.closing += lambda *_a: _stop_easter_egg_fx()
+        except Exception:
+            pass
         server.configure_window_hooks(embedded=_open_embedded_window, browser=_open_default_browser,
-                                      devtools=_open_devtools)
+                                      devtools=_open_devtools, egg=_start_easter_egg_fx,
+                                      egg_stop=_stop_easter_egg_fx)
 
         def on_start():
             try:
@@ -520,8 +560,12 @@ def run_webview(url: str, w: int, h: int) -> bool:
             _style_window_now(window, refresh=True)
             _ensure_titlebar_thread()
 
-        webview.start(on_start, gui="edgechromium", private_mode=False, storage_path=str(config.app_dir() / "webview"))
-        return True
+        try:
+            webview.start(on_start, gui="edgechromium", private_mode=False,
+                          storage_path=str(config.app_dir() / "webview"))
+            return True
+        finally:
+            _stop_easter_egg_fx()
     except Exception as e:  # noqa: BLE001
         server.EMBEDDED_OPENER = None
         print(f"[webview] 启动失败，改用浏览器模式：{e}")
@@ -537,7 +581,9 @@ def run_browser(url: str, w: int, h: int) -> None:
     ]
     for p in edge_paths:
         if p.exists():
+            ex, ey = _centered_window_pos(w, h)
             subprocess.Popen([str(p), f"--app={url}", f"--window-size={w},{h}",
+                              f"--window-position={ex},{ey}",
                               "--disable-features=Translate", f"--user-data-dir={config.app_dir() / 'edge-profile'}"])
             return
     import webbrowser

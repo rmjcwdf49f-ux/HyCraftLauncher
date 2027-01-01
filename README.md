@@ -1,4 +1,4 @@
-# HyCraft Launcher v1.1
+# HyCraft Launcher v1.2
 
 Python + HTML + **WebView2** 套壳的 Minecraft 启动器，界面仿 MC 风格：左侧图标栏 + 版本列表 + 右侧账户/启动面板。
 全局设置使用**原生 Tkinter 窗口**，配色与主界面同步。
