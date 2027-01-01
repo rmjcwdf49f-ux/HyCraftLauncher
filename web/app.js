@@ -27,6 +27,8 @@ const S = {
   modSource: "modrinth", modCat: "", modOffset: 0, modHits: [], modQuery: "", modSelId: "",
   rpSource: "modrinth", rpKind: "rp", rpCat: "", rpOffset: 0, rpHits: [], rpQuery: "", rpSelId: "",
   installed: null, view: "launch", launchTimer: null, lastLaunchRunning: false,
+  launchInstances: [], logIid: 0, launchSig: "", logTabsSig: "", _notifiedExit: {},
+  wsData: null, wsTab: "worlds", wsLoadError: "",
   verQuery: "", mcFolders: [], foldedGroups: (() => { try { return JSON.parse(localStorage.getItem("hy.collapsedFolders") || "{}"); } catch (e) { return {}; } })(),
   themes: [], folders: [],
 };
@@ -151,9 +153,14 @@ function renderAvatar(host, account, size = 64) {
 }
 
 /* ============================================================ 主题 */
+let eggActive = false;
+let eggTimer = null;
+let eggThemeIds = [];
+
 function systemDark() { return window.matchMedia("(prefers-color-scheme: dark)").matches; }
 
 function applyTheme(cfg) {
+  if (eggActive) return;
   const root = document.documentElement;
   root.dataset.theme = cfg.theme || "classic";
   const mode = cfg.appearance || "system";
@@ -171,6 +178,7 @@ async function refreshState() {
   S.account = st.account; S.javas = st.javas; S.ram = st.ram;
   S.bedrock = st.bedrock; S.themes = st.themes; S.folders = st.folders;
   S.mcFolder = st.mcFolder; S.mcFolders = st.mcFolders || []; S.launch = st.launch;
+  S.launchInstances = (st.launch && st.launch.instances) || S.launchInstances || [];
   applyTheme(S.cfg);
   renderAll();
   return st;
@@ -189,6 +197,7 @@ function renderAll() {
   renderRpTarget();
   renderInstalledSide();
   renderDownloadTarget();
+  renderWsPanel();
 }
 
 function renderChips() {
@@ -203,6 +212,31 @@ function renderChips() {
 
 /* ============================================================ 版本列表 */
 function currentVersion() { return S.versions.find((v) => (v.key || v.id) === S.selected) || null; }
+
+function normRootPath(p) {
+  return String(p || "").replace(/\//g, "\\").replace(/\\+$/g, "").toLowerCase();
+}
+
+function instanceMatchesVersion(inst, v) {
+  if (!inst || !v) return false;
+  if (String(inst.version || "") !== String(v.id || "")) return false;
+  const ir = normRootPath(inst.root || "");
+  const vr = normRootPath(v.root || "");
+  if (!ir || !vr) return true;
+  return ir === vr;
+}
+
+function runningInstancesForVersion(v) {
+  if (!v) return [];
+  return (S.launchInstances || []).filter((x) => x && x.running && instanceMatchesVersion(x, v));
+}
+
+function renderVersionsKeepScroll() {
+  const el = $("#versionList");
+  const top = el ? el.scrollTop : 0;
+  renderVersions();
+  if (el) el.scrollTop = top;
+}
 
 function rootLabel(root) {
   if (!root) return ".minecraft";
@@ -225,6 +259,7 @@ function versionRow(v) {
   const loaderTag = v.loader && v.loader !== "Vanilla" && v.loader !== "未知" && v.loader !== "继承"
     ? `<span class="tag loader" style="background:${LOADER_COLOR[v.loader] || "var(--accent)"}">${v.loader}${v.loaderVersion ? " " + v.loaderVersion.slice(0, 10) : ""}</span>`
     : `<span class="tag">原版</span>`;
+  const runs = v.id === "__bedrock__" ? [] : runningInstancesForVersion(v);
   item.innerHTML = `
     <div class="v-icon"><canvas width="16" height="16"></canvas></div>
     <div class="v-body">
@@ -233,6 +268,7 @@ function versionRow(v) {
         ${loaderTag}
         <span class="tag">MC ${escapeHtml(v.mcVersion || v.id)}</span>
         <span class="tag">Java ${v.javaMajor || "?"}</span>
+        ${runs.length ? `<span class="tag run">运行中${runs.length > 1 ? " ×" + runs.length : ""}</span>` : ""}
         ${v.needsJar ? '<span class="tag warn">缺 Jar</span>' : ""}
         ${v.mods ? `<span class="tag">${v.mods} 模组</span>` : ""}
       </div>
@@ -240,8 +276,8 @@ function versionRow(v) {
     <div class="v-right"><button class="v-go">启动</button></div>`;
   drawBlockIcon(item.querySelector("canvas"), v.icon || "grass");
   item.onclick = () => selectVersion(v.key || v.id);
-  item.ondblclick = () => { selectVersion(v.key || v.id); doLaunch(); };
-  item.querySelector(".v-go").onclick = (e) => { e.stopPropagation(); selectVersion(v.key || v.id); doLaunch(); };
+  item.ondblclick = () => { selectVersion(v.key || v.id); doLaunch({ relaunch: true }); };
+  item.querySelector(".v-go").onclick = (e) => { e.stopPropagation(); selectVersion(v.key || v.id); doLaunch({ relaunch: true }); };
   return item;
 }
 
@@ -356,6 +392,8 @@ function selectVersion(id) {
   renderVersions();
   renderSelection();
   renderVersionSettings();
+  S.wsData = null;
+  loadVersionData();
   renderModsTarget();
   renderRpTarget();
   if (S.view === "mods") { S.modOffset = 0; loadInstalled(); loadMods(); }
@@ -384,7 +422,8 @@ function renderSelection() {
       <div class="sel-cell"><div class="k">账户</div><div class="v">Xbox 账户（游戏内）</div></div>`;
     $("#launchLabel").textContent = "启动基岩版";
     $("#launchSub").textContent = "通过专属链接协议唤起";
-    $("#btnLaunch").classList.remove("running");
+    const btnB = $("#btnLaunch"); btnB.classList.remove("running"); btnB.disabled = false;
+    const btnRelaunchB = $("#btnRelaunch"); if (btnRelaunchB) btnRelaunchB.hidden = true;
     $("#btnVersionSettings").disabled = true;
     return;
   }
@@ -401,6 +440,8 @@ function renderSelection() {
       <div class="sel-cell"><div class="k">账户</div><div class="v">${S.account ? escapeHtml(S.account.name) : "未登录"}</div></div>`;
     $("#launchLabel").textContent = "启动游戏";
     $("#launchSub").textContent = "选择版本后可启动";
+    const btnN = $("#btnLaunch"); btnN.classList.remove("running"); btnN.disabled = false;
+    const btnRelaunchN = $("#btnRelaunch"); if (btnRelaunchN) btnRelaunchN.hidden = true;
     return;
   }
 
@@ -419,14 +460,22 @@ function renderSelection() {
     <div class="sel-cell"><div class="k">账户</div><div class="v">${S.account ? escapeHtml(S.account.name) : "未登录"}</div></div>
     <div class="sel-cell"><div class="k">模组</div><div class="v">${v.mods || 0} 个</div></div>
     <div class="sel-cell"><div class="k">占用</div><div class="v">${v.sizeMB || 0} MB</div></div>`;
-  $("#launchLabel").textContent = "启动游戏";
-  $("#launchSub").textContent = S.account ? `使用 ${S.account.name} 登录` : "未登录账户，将以离线玩家启动";
-  if (S.launch && S.launch.running) {
-    $("#btnLaunch").classList.add("running");
-    $("#launchLabel").textContent = "游戏运行中";
-    $("#launchSub").textContent = "点击查看日志 / 结束进程";
+  const runs = runningInstancesForVersion(v);
+  const btnLaunch = $("#btnLaunch");
+  const btnRelaunch = $("#btnRelaunch");
+  if (runs.length) {
+    btnLaunch.classList.add("running");
+    $("#launchLabel").textContent = "查看日志";
+    $("#launchSub").textContent = `运行中 ${runs.length} 个实例 · 点击查看日志`;
+    if (btnRelaunch) {
+      btnRelaunch.hidden = false;
+      btnRelaunch.textContent = runs.length > 1 ? `再次启动（已有 ${runs.length} 个实例）` : "再次启动";
+    }
   } else {
-    $("#btnLaunch").classList.remove("running");
+    btnLaunch.classList.remove("running");
+    $("#launchLabel").textContent = "启动游戏";
+    $("#launchSub").textContent = S.account ? `使用 ${S.account.name} 登录` : "未登录账户，将以离线玩家启动";
+    if (btnRelaunch) btnRelaunch.hidden = true;
   }
 }
 
@@ -575,74 +624,156 @@ async function openAccountModal(tab = "offline") {
   });
 }
 
-/* ============================================================ 启动 */
-async function doLaunch() {
-  if (S.launch && S.launch.running) { openLogDrawer(); return; }
+/* ============================================================ 启动（支持多开） */
+async function doLaunch(opts = {}) {
+  const o = opts || {};
+  const targetWorld = o.world || "";
+  const targetServer = o.server || "";
+  const relaunch = !!o.relaunch;
+  const targeted = !!(targetWorld || targetServer);
   if (S.selected === "__bedrock__") { openBedrockModal(); return; }
   if (!S.selected) { toast("请先在左侧选择一个版本", "err"); return; }
   if (!S.account) { toast("还没有账户，先添加一个（离线登录即可）", "err"); openAccountModal("offline"); return; }
   const v = currentVersion();
   if (!v) { toast("版本不存在，请重新扫描", "err"); return; }
-  $("#btnLaunch").disabled = true;
-  $("#launchLabel").textContent = "正在启动…";
-  $("#launchSub").textContent = "检查依赖库与资源文件";
+
+  const runs = runningInstancesForVersion(v);
+  // 当前选中版本已有实例：主按钮=查看日志；再次启动由下面的文字按钮/双击/列表启动触发
+  if (!targeted && !relaunch && runs.length) {
+    openLogDrawer(runs[runs.length - 1].iid);
+    return;
+  }
+  const btnLaunch = $("#btnLaunch");
+  const mainStarting = !targeted && !relaunch && !runs.length;
+  if (mainStarting) {
+    btnLaunch.disabled = true;
+    $("#launchLabel").textContent = "正在启动…";
+    $("#launchSub").textContent = "检查依赖库与资源文件";
+  }
   try {
-    await api("launch.java", { id: v.id, root: v.root || "" });
+    const payload = { id: v.id, root: v.root || "", key: v.key || "" };
+    if (targetWorld) payload.world = targetWorld;
+    if (targetServer) payload.server = targetServer;
+    const r = await api("launch.java", payload);
     api("config.set", { patch: { lastVersion: v.id } }).catch(() => {});
+    S.logIid = r.iid || 0;
     S.lastLaunchRunning = true;
-    openLogDrawer();
+    openLogDrawer(S.logIid);
     startLaunchPolling();
-    toast("正在启动 " + v.name, "ok");
+    toast(targetWorld ? `正在启动世界：${v.name}` : targetServer ? `正在连接服务器：${targetServer}` : "正在启动 " + v.name, "ok");
   } catch (e) {
     toast("启动失败：" + e.message, "err");
-    $("#launchLabel").textContent = "启动游戏";
-    $("#launchSub").textContent = "重试或查看日志";
   } finally {
-    $("#btnLaunch").disabled = false;
+    btnLaunch.disabled = false;
+    renderSelection();
   }
 }
 
 function startLaunchPolling() {
   if (S.launchTimer) clearInterval(S.launchTimer);
-  S.launchTimer = setInterval(pollLaunch, 1200);
+  S.launchTimer = setInterval(pollLaunch, 900);
   pollLaunch();
+}
+
+function renderLogInstances(st) {
+  const host = $("#logInstances");
+  if (!host) return;
+  const insts = (st && st.instances) || S.launchInstances || [];
+  const show = insts.filter((x) => x.running || x.iid === S.logIid);
+  if (!show.length) { host.innerHTML = ""; return; }
+  host.innerHTML = show.map((x) => `
+    <button class="log-tab ${x.iid === S.logIid ? "active" : ""} ${x.running ? "" : "exited"}" data-log-iid="${x.iid}" title="切换到该实例的日志">
+      <span class="dot"></span>${escapeHtml(x.version)}${x.pid ? " · PID " + x.pid : ""}${x.running ? "" : (x.status === "error" ? " · 启动失败" : " · 已退出")}
+    </button>`).join("");
+  host.querySelectorAll("[data-log-iid]").forEach((b) => {
+    b.onclick = () => { S.logIid = Number(b.dataset.logIid) || 0; pollLaunch(); };
+  });
 }
 
 async function pollLaunch() {
   let st;
-  try { st = await api("launch.status"); } catch (e) { return; }
-  S.launch = st;
-  const body = $("#logBody");
-  const nearBottom = body.scrollTop + body.clientHeight >= body.scrollHeight - 40;
-  body.textContent = (st.logs || []).join("\n");
-  if (nearBottom) body.scrollTop = body.scrollHeight;
+  try { st = await api("launch.status", { iid: S.logIid || 0 }); } catch (e) { return; }
+  const insts = st.instances || [];
+  const prev = S._prevInstances || [];
 
+  S.launch = st;
+  S.launchInstances = insts;
+  if (st.iid) S.logIid = st.iid;
+  const body = $("#logBody");
+  if (body) {
+    const nearBottom = body.scrollTop + body.clientHeight >= body.scrollHeight - 40;
+    body.textContent = (st.logs || []).join("\n");
+    if (nearBottom) body.scrollTop = body.scrollHeight;
+  }
+
+  const cur = insts.find((x) => x.iid === st.iid) || null;
   const stateEl = $("#logState");
-  if (st.running) {
-    stateEl.textContent = st.pid ? `运行中 · PID ${st.pid}` : "启动中…";
-    stateEl.classList.add("running");
-  } else {
-    stateEl.textContent = st.exitCode !== null && st.exitCode !== undefined ? `已退出 (${st.exitCode})` : "未运行";
-    stateEl.classList.remove("running");
+  if (stateEl) {
+    if (cur && cur.running) {
+      stateEl.textContent = cur.pid ? `运行中 · PID ${cur.pid}` : "启动中…";
+      stateEl.classList.add("running");
+    } else if (cur && cur.status === "error") {
+      stateEl.textContent = "启动失败";
+      stateEl.classList.remove("running");
+    } else if (cur) {
+      stateEl.textContent = cur.exitCode !== null && cur.exitCode !== undefined ? `已退出 (${cur.exitCode})` : "已退出";
+      stateEl.classList.remove("running");
+    } else {
+      stateEl.textContent = "未运行";
+      stateEl.classList.remove("running");
+    }
   }
-  if (S.lastLaunchRunning && !st.running) {
-    S.lastLaunchRunning = false;
-    $("#btnLaunch").classList.remove("running");
-    if (st.error) toast("启动失败：" + st.error, "err");
-    else toast("游戏已退出", "ok");
+  const titleEl = $("#logTitle");
+  if (titleEl) {
+    titleEl.textContent = "游戏日志" + (cur ? ` · ${cur.version}${cur.pid ? " · PID " + cur.pid : ""}` : "");
+  }
+  const killBtn = $("#btnKillGame");
+  if (killBtn) killBtn.disabled = !(cur && cur.running && cur.pid);
+
+  const sig = insts.map((x) => `${x.iid}:${x.running ? 1 : 0}:${x.pid}:${x.status}`).join("|");
+  const tabsSig = `${st.iid}|${sig}`;
+  if (tabsSig !== S.logTabsSig) {
+    S.logTabsSig = tabsSig;
+    renderLogInstances(st);
+  }
+  if (sig !== S.launchSig) {
+    const prevMap = {};
+    prev.forEach((x) => { if (x.running) prevMap[x.iid] = x; });
+    insts.forEach((x) => {
+      if (x.running) return;
+      if (S._notifiedExit[x.iid]) return;
+      const was = !!prevMap[x.iid];
+      const nowEnded = !x.running;
+      if (was || (x.status === "error" && nowEnded)) {
+        S._notifiedExit[x.iid] = true;
+        if (x.status === "error") toast(`启动失败：${x.version}${x.error ? " · " + x.error : ""}`, "err");
+        else toast(`游戏已退出：${x.version}`, "ok");
+      }
+    });
+    S._prevInstances = insts.map((x) => ({ ...x }));
+    S.launchSig = sig;
     renderSelection();
-    if (S.launchTimer) { clearInterval(S.launchTimer); S.launchTimer = null; }
+    renderVersionsKeepScroll();
+    if (st.running) $("#logDrawer").classList.add("show");
+  } else if (!insts.some((x) => x.running) && S.launchSig) {
+    // 保持日志实例条显示当前/已退出状态
   }
-  if (st.running) {
-    $("#btnLaunch").classList.add("running");
-    $("#launchLabel").textContent = "游戏运行中";
-    $("#launchSub").textContent = "点击查看日志";
+  if (!st.running && S.launchTimer) {
+    clearInterval(S.launchTimer);
+    S.launchTimer = null;
   }
+  if (st.running) renderSelection();
 }
 
-function openLogDrawer() {
+function openLogDrawer(iid) {
+  if (iid !== undefined && iid !== null && iid !== 0) S.logIid = Number(iid) || 0;
+  if (!S.logIid) {
+    const selRuns = S.selected !== "__bedrock__" ? runningInstancesForVersion(currentVersion()) : [];
+    const allRuns = (S.launchInstances || []).filter((x) => x.running);
+    const pick = selRuns.length ? selRuns[selRuns.length - 1] : allRuns[allRuns.length - 1];
+    if (pick) S.logIid = pick.iid;
+  }
   $("#logDrawer").classList.add("show");
-  $("#logTitle").textContent = "游戏日志" + (S.selected && S.selected !== "__bedrock__" ? " · " + S.selected : "");
   if (!S.launchTimer) startLaunchPolling();
 }
 
@@ -765,11 +896,150 @@ function renderVersionSettings() {
   $("#vsFolderBtn", host).onclick = () => api("folder.open", { kind: "version", id: v.id, root: v.root || "" }).catch((e) => toast(e.message, "err"));
 }
 
-/* ============================================================ 下载 */
-function normRootPath(p) {
-  return String(p || "").replace(/\//g, "\\").replace(/\\+$/g, "").toLowerCase();
+/* ============================================================ 世界与服务器 */
+function fmtPlayed(ms) {
+  const n = Number(ms) || 0;
+  if (!n) return "从未";
+  const d = new Date(n);
+  if (Number.isNaN(d.getTime())) return "未知";
+  const p = (x) => String(x).padStart(2, "0");
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
 }
 
+async function loadVersionData() {
+  const v = currentVersion();
+  if (!v || S.selected === "__bedrock__") {
+    S.wsData = null; S.wsLoadError = "";
+    renderWsPanel();
+    return;
+  }
+  const keyNow = v.key || v.id;
+  S.wsLoadError = "";
+  try {
+    const r = await api("version.data", { id: v.id, root: v.root || "" });
+    const cur = currentVersion();
+    if (!cur || (cur.key || cur.id) !== keyNow) return;
+    S.wsData = r;
+  } catch (e) {
+    const cur = currentVersion();
+    if (!cur || (cur.key || cur.id) !== keyNow) return;
+    S.wsData = null;
+    S.wsLoadError = e.message || "读取失败";
+  }
+  renderWsPanel();
+}
+
+function renderWsPanel() {
+  const host = $("#wsList");
+  if (!host) return;
+  const v = currentVersion();
+  const isJava = !!v && S.selected !== "__bedrock__";
+  const hint = $("#wsDirHint");
+  const wc = $("#wsWorldCount"), sc = $("#wsServerCount");
+  const data = S.wsData || { worlds: [], servers: [], gameDir: "" };
+  const worlds = data.worlds || [], servers = data.servers || [];
+  if (wc) wc.textContent = isJava ? worlds.length : 0;
+  if (sc) sc.textContent = isJava ? servers.length : 0;
+  if (hint) { hint.textContent = isJava ? (data.gameDir || "") : ""; hint.title = isJava ? (data.gameDir || "") : ""; }
+  $$(".ws-tab").forEach((b) => b.classList.toggle("active", b.dataset.ws === S.wsTab));
+
+  if (!isJava) {
+    host.innerHTML = `<div class="list-empty">选择 Java 版本后显示该版本的世界与服务器</div>`;
+    return;
+  }
+  if (S.wsLoadError) {
+    host.innerHTML = `<div class="list-empty">读取世界与服务器失败：${escapeHtml(S.wsLoadError)}</div>`;
+    return;
+  }
+  if (S.wsTab === "worlds") {
+    if (!worlds.length) {
+      host.innerHTML = `<div class="list-empty">该版本还没有单人世界（saves 文件夹为空）。<br>启动一次游戏并创建世界后会显示在这里。</div>`;
+      return;
+    }
+    host.innerHTML = worlds.map((w) => `
+      <div class="ws-row" data-world="${escapeHtml(w.id)}">
+        <div class="ws-ico"><canvas width="16" height="16"></canvas></div>
+        <div class="ws-main">
+          <div class="ws-name" title="${escapeHtml(w.name)}">${escapeHtml(w.name)}</div>
+          <div class="ws-meta">${escapeHtml(w.gameTypeLabel || "未知")}${w.hardcore ? " · 极限" : ""} · 上次游玩 ${escapeHtml(fmtPlayed(w.lastPlayed))}${w.version ? " · " + escapeHtml(w.version) : ""}</div>
+          <div class="ws-path" title="${escapeHtml(w.path || "")}">saves\\${escapeHtml(w.folder || w.id)}</div>
+        </div>
+        <button class="mc-btn tiny" data-ws-world="${escapeHtml(w.id)}" title="直接启动这个单人世界（需要 MC 1.20+）">启动世界</button>
+      </div>`).join("");
+    host.querySelectorAll(".ws-row").forEach((row, i) => {
+      drawBlockIcon(row.querySelector("canvas"), i % 3 === 0 ? "grass" : (i % 3 === 1 ? "anvil" : "fabric"));
+      const btn = row.querySelector("[data-ws-world]");
+      btn.onclick = () => {
+        const wid = row.dataset.world;
+        toast("正在启动世界：" + (worlds.find((x) => x.id === wid)?.name || wid), "ok");
+        doLaunch({ world: wid });
+      };
+    });
+  } else {
+    if (!servers.length) {
+      host.innerHTML = `<div class="list-empty">该版本还没有保存的服务器。<br>点上方「添加服务器」写入 servers.dat，添加后会显示在这里。</div>`;
+      return;
+    }
+    host.innerHTML = servers.map((s) => `
+      <div class="ws-row" data-server="${escapeHtml(s.ip)}">
+        <div class="ws-ico"><canvas width="16" height="16"></canvas></div>
+        <div class="ws-main">
+          <div class="ws-name" title="${escapeHtml(s.name)}">${escapeHtml(s.name)}</div>
+          <div class="ws-meta">${escapeHtml(s.ip)}</div>
+        </div>
+        <button class="mc-btn tiny" data-ws-server="${escapeHtml(s.ip)}" title="直接连接这个服务器">连接</button>
+      </div>`).join("");
+    host.querySelectorAll(".ws-row").forEach((row) => {
+      drawBlockIcon(row.querySelector("canvas"), "bedrock");
+      row.querySelector("[data-ws-server]").onclick = () => {
+        const ip = row.dataset.server;
+        toast("正在连接服务器：" + ip, "ok");
+        doLaunch({ server: ip });
+      };
+    });
+  }
+}
+
+function openAddServerModal() {
+  const v = currentVersion();
+  if (!v || S.selected === "__bedrock__") { toast("请先选择一个 Java 版本", "err"); return; }
+  const body = `
+    <div class="hint-banner">服务器会保存到该版本的 <b>servers.dat</b>，与游戏内「多人游戏 → 添加服务器」显示在同一列表。</div>
+    <div class="field"><label>服务器名称（可留空）</label>
+      <input id="srvName" placeholder="例如 我的生存服"></div>
+    <div class="field"><label>服务器地址</label>
+      <input id="srvAddr" placeholder="例如 play.example.com 或 127.0.0.1:25565" autocomplete="off" spellcheck="false">
+      <div class="hint">支持域名、IP、带端口（默认 25565）。</div></div>`;
+  const m = openModal({
+    title: "添加服务器 · " + v.name,
+    body,
+    footer: `<button class="mc-btn ghost" data-close>取消</button><button class="mc-btn primary" id="srvSave">添加</button>`,
+    width: 500,
+  });
+  const doSave = async () => {
+    const name = $("#srvName", m).value.trim();
+    const address = $("#srvAddr", m).value.trim();
+    if (!address) { toast("请填写服务器地址", "err"); $("#srvAddr", m).focus(); return; }
+    const btn = $("#srvSave", m);
+    btn.disabled = true;
+    try {
+      const r = await api("server.add", { id: v.id, root: v.root || "", name, address });
+      S.wsData = S.wsData || { worlds: [], servers: [], gameDir: r.gameDir || "" };
+      S.wsData.servers = r.servers || [];
+      S.wsData.gameDir = r.gameDir || S.wsData.gameDir || "";
+      S.wsTab = "servers";
+      renderWsPanel();
+      closeModal();
+      toast(r.updated ? "已更新服务器名称" : "已添加服务器：" + address, "ok");
+    } catch (e) {
+      toast(e.message, "err");
+    } finally { btn.disabled = false; }
+  };
+  $("#srvSave", m).onclick = doSave;
+  $("#srvAddr", m).addEventListener("keydown", (ev) => { if (ev.key === "Enter") { ev.preventDefault(); doSave(); } });
+}
+
+/* ============================================================ 下载 */
 function renderDownloadTarget() {
   const sel = $("#dlTargetSel");
   if (!sel) return;
@@ -1537,6 +1807,7 @@ function renderQuickSettings() {
   const defs = [
     { k: "animations", n: "动画效果", d: "视差与悬浮动画" },
     { k: "versionIsolation", n: "版本隔离", d: "各版本独立 mods/存档" },
+    { k: "exitWorldCloseGame", n: "退出世界后自动关闭游戏", d: "直接启动世界时生效，退出并保存后自动关闭（仿网易版）" },
     { k: "closeAfterLaunch", n: "启动后关闭启动器", d: "" },
     { k: "checkAssets", n: "启动前补全资源", d: "自动下载缺失依赖" },
     { k: "showSnapshots", n: "显示快照", d: "" },
@@ -1557,7 +1828,7 @@ function renderQuickSettings() {
       el.classList.toggle("on", nv);
       try {
         await api("config.set", { patch: { [k]: nv } });
-        renderVersions(); renderSelection(); renderChips();
+        renderVersions(); renderSelection(); renderChips(); renderWsPanel();
       } catch (e) { toast(e.message, "err"); }
     };
   });
@@ -1644,10 +1915,28 @@ function fmtSpeed(bps) {
 function openDevModeConfirm() {
   const m = openModal({
     title: "进入开发者选项",
-    width: 460,
+    width: 480,
     body: `<div class="hint-banner">你已连续点击启动器左上角 Logo 10 次。</div>
-           <div class="hint">是否进入开发者选项并打开当前界面的 WebView2 开发者工具（DevTools）？</div>`,
+           <div class="hint">是否进入 <span class="dev-egg-word" data-egg-word="1">开发者选项</span> 并打开当前界面的 WebView2 开发者工具（DevTools）？</div>`,
     footer: `<button class="mc-btn" id="devModeNo">否</button><button class="mc-btn primary" id="devModeYes">是</button>`,
+  });
+  // 标题里的“开发者选项”也可以点击计数
+  const h3 = m.querySelector(".modal-head h3");
+  if (h3) h3.innerHTML = `进入<span class="dev-egg-word" data-egg-word="1">开发者选项</span>`;
+  let eggClicks = 0;
+  let eggClickTimer = null;
+  m.querySelectorAll("[data-egg-word]").forEach((el) => {
+    el.onclick = (ev) => {
+      ev.stopPropagation();
+      eggClicks += 1;
+      clearTimeout(eggClickTimer);
+      eggClickTimer = setTimeout(() => { eggClicks = 0; }, 1600);
+      if (eggClicks >= 8) {
+        eggClicks = 0;
+        clearTimeout(eggClickTimer);
+        openEggWarning();
+      }
+    };
   });
   const no = m.querySelector("#devModeNo"), yes = m.querySelector("#devModeYes");
   if (no) no.onclick = closeModal;
@@ -1661,6 +1950,66 @@ function openDevModeConfirm() {
   };
 }
 
+/* 彩蛋前的光敏性警告 */
+function openEggWarning() {
+  const m = openModal({
+    title: "光敏性警告",
+    width: 520,
+    body: `<div class="egg-warn-box">
+             <div class="egg-warn-title">⚠ 光敏性癫痫 / 闪烁画面警告</div>
+             <div class="hint">接下来触发的彩蛋包含<strong>快速连续变化的主题颜色</strong>、<strong>整个启动器应用窗口在屏幕上持续抖动</strong>、<strong>整个电脑屏幕颜色反复反转</strong>以及<strong>屏幕画面反复上下颠倒</strong>效果，可能会引起光敏性癫痫发作、眩晕或眼睛不适。</div>
+             <div class="hint">如果你有癫痫病史、光敏病史，或对闪烁、快速变化、抖动或翻转的画面敏感，请不要继续，立即点击「取消」。</div>
+             <div class="hint">触发后的效果会一直持续，直到关闭启动器窗口为止；关闭后会自动恢复屏幕颜色与方向。</div>
+           </div>`,
+    footer: `<button class="mc-btn" id="eggWarnCancel">取消</button><button class="mc-btn danger" id="eggWarnGo">我已知晓风险，继续</button>`,
+  });
+  const cancel = m.querySelector("#eggWarnCancel");
+  const go = m.querySelector("#eggWarnGo");
+  if (cancel) cancel.onclick = closeModal;
+  if (go) go.onclick = () => {
+    closeModal();
+    startEasterEgg();
+  };
+}
+
+/* 彩蛋本体：主题循环切换 + 整个桌面反色 + 整个应用窗口抖动 + 屏幕反复上下颠倒，持续到窗口关闭 */
+function startEasterEgg() {
+  if (eggActive) return;
+  eggActive = true;
+  const root = document.documentElement;
+  const builtin = ["classic", "lush", "redstone", "lapis", "amethyst", "nether", "end", "gold", "sakura", "deepslate"];
+  let ids = (S.themes || []).map((t) => t && t.id).filter(Boolean);
+  if (!ids.length) ids = builtin.slice();
+  // 只保留主题面板里实际存在的自带主题
+  const cur = root.dataset.theme || "classic";
+  let idx = Math.max(0, ids.indexOf(cur));
+  eggThemeIds = ids;
+
+  const applyEggTheme = () => {
+    root.dataset.theme = eggThemeIds[idx % eggThemeIds.length];
+    idx += 1;
+  };
+  applyEggTheme();
+  if (eggTimer) clearInterval(eggTimer);
+  eggTimer = setInterval(applyEggTheme, 320);
+
+  // 原生特效：全屏反色、移动真实应用窗口、旋转主屏方向（仅 WebView2 窗口模式可用）
+  api("app.egg_start").then((r) => {
+    if (!eggActive) return;
+    const fx = [];
+    if (r.invert) fx.push("整个桌面颜色反复反转");
+    if (r.shake) fx.push("应用窗口抖动");
+    if (r.flip) fx.push("屏幕反复上下颠倒");
+    toast("彩蛋已触发——主题循环" + (fx.length ? "、" + fx.join("、") : "") + "会持续到关闭窗口", "ok");
+  }).catch(() => {
+    if (!eggActive) return;
+    // 浏览器模式无原生窗口/桌面权限时的降级效果（仅影响页面内容）
+    root.classList.add("egg-invert");
+    document.body.classList.add("egg-shake");
+    toast("彩蛋已触发（浏览器降级模式）——主题循环、窗口抽搐与反色会持续到关闭窗口", "ok");
+  });
+}
+
 /* ============================================================ 事件绑定 */
 function bind() {
   drawLogo($("#logoCanvas"));
@@ -1668,7 +2017,14 @@ function bind() {
   $$(".rail-btn[data-view]").forEach((b) => (b.onclick = () => switchView(b.dataset.view)));
   $("#railAccount").onclick = () => openAccountModal("offline");
 
-  $("#btnLaunch").onclick = doLaunch;
+  $("#btnLaunch").onclick = () => doLaunch();
+  const relaunchEl = $("#btnRelaunch");
+  if (relaunchEl) relaunchEl.onclick = () => doLaunch({ relaunch: true });
+  $$(".ws-tab").forEach((b) => (b.onclick = () => { S.wsTab = b.dataset.ws || "worlds"; renderWsPanel(); }));
+  const wsRefreshEl = $("#btnWsRefresh");
+  if (wsRefreshEl) wsRefreshEl.onclick = () => loadVersionData();
+  const addServerEl = $("#btnAddServer");
+  if (addServerEl) addServerEl.onclick = openAddServerModal;
   $("#btnAddAccount").onclick = () => openAccountModal("offline");
   $("#btnSwitchAccount").onclick = () => openAccountModal("offline");
   $("#btnAccountMenu").onclick = () => openAccountModal("offline");
@@ -1887,8 +2243,12 @@ function bind() {
     catch (e) { toast("复制失败", "err"); }
   };
   $("#btnKillGame").onclick = async () => {
-    try { await api("launch.stop"); toast("已结束游戏进程", "ok"); }
-    catch (e) { toast(e.message, "err"); }
+    try {
+      const iid = S.logIid || 0;
+      await api("launch.stop", iid ? { iid } : {});
+      toast("已结束当前游戏实例", "ok");
+      pollLaunch();
+    } catch (e) { toast(e.message, "err"); }
   };
 
   document.addEventListener("keydown", (e) => {
@@ -1898,13 +2258,16 @@ function bind() {
   /* 从原生设置窗口回来后刷新 */
   window.addEventListener("focus", async () => {
     try {
-      const before = JSON.stringify({ t: S.cfg.theme, a: S.cfg.appearance, v: S.cfg.versionIsolation });
+      const before = JSON.stringify({ t: S.cfg.theme, a: S.cfg.appearance, v: S.cfg.versionIsolation,
+        e: S.cfg.exitWorldCloseGame });
       const st = await api("state");
       S.cfg = st.config; S.versions = st.versions; S.accounts = st.accounts; S.account = st.account;
       S.javas = st.javas; S.ram = st.ram; S.bedrock = st.bedrock; S.mcFolder = st.mcFolder; S.mcFolders = st.mcFolders || [];
+      S.launch = st.launch; S.launchInstances = (st.launch && st.launch.instances) || S.launchInstances || [];
       applyTheme(S.cfg);
-      const after = JSON.stringify({ t: S.cfg.theme, a: S.cfg.appearance, v: S.cfg.versionIsolation });
+      const after = JSON.stringify({ t: S.cfg.theme, a: S.cfg.appearance, v: S.cfg.versionIsolation, e: S.cfg.exitWorldCloseGame });
       renderAll();
+      loadVersionData();
       if (before !== after) toast("设置已更新", "ok");
     } catch (e) { /* 忽略 */ }
   });
@@ -1931,9 +2294,21 @@ async function openNativeSettings() {
     S.selected = hit ? (hit.key || hit.id) : "";
     if (S.selected) localStorage.setItem("hy.version", S.selected);
   }
-  renderVersions(); renderSelection(); renderVersionSettings();
+  renderVersions(); renderSelection(); renderVersionSettings(); loadVersionData();
   const st = await api("launch.status").catch(() => null);
-  if (st && st.running) { S.lastLaunchRunning = true; openLogDrawer(); startLaunchPolling(); }
+  if (st) {
+    S.launch = st;
+    S.launchInstances = st.instances || [];
+    S._prevInstances = (st.instances || []).map((x) => ({ ...x }));
+    S.launchSig = (st.instances || []).map((x) => `${x.iid}:${x.running ? 1 : 0}:${x.pid}:${x.status}`).join("|");
+    renderSelection(); renderVersionsKeepScroll();
+    if (st.running) {
+      S.lastLaunchRunning = true;
+      S.logIid = (st.instances || []).filter((x) => x.running).slice(-1)[0]?.iid || st.iid || 0;
+      openLogDrawer(S.logIid);
+      startLaunchPolling();
+    }
+  }
   const h = (location.hash || "").replace("#", "");
   if (h && VIEW_META[h]) switchView(h);
 })();

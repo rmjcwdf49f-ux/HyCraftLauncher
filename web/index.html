@@ -155,6 +155,7 @@
                 <span class="launch-sub" id="launchSub">选择版本后可启动</span>
               </span>
             </button>
+            <button class="launch-again" id="btnRelaunch" hidden>再次启动</button>
             <div class="launch-secondary">
               <button class="mc-btn ghost" id="btnGlobalSettings">
                 <svg viewBox="0 0 16 16" shape-rendering="crispEdges"><path d="M7 1h2v2h2v2h2v2h2v2h-2v2h-2v2H9v2H7v-2H5v-2H3V9H1V7h2V5h2V3h2z" fill="currentColor"/><rect x="6" y="6" width="4" height="4" fill="#0b0e14"/></svg>
@@ -180,6 +181,26 @@
           </div>
           <div class="vs-body" id="vsBody">
             <div class="list-empty">选择版本后可单独设置</div>
+          </div>
+        </div>
+
+        <!-- 当前版本的世界与服务器 -->
+        <div class="panel ws-panel" id="wsPanel">
+          <div class="panel-title ws-title">
+            <span>世界与服务器</span>
+            <span class="panel-hint" id="wsDirHint"></span>
+          </div>
+          <div class="ws-body">
+            <div class="ws-tabs">
+              <button class="ws-tab active" data-ws="worlds">世界 <b id="wsWorldCount">0</b></button>
+              <button class="ws-tab" data-ws="servers">服务器 <b id="wsServerCount">0</b></button>
+              <span style="flex:1"></span>
+              <button class="mc-btn tiny ghost" id="btnWsRefresh">刷新</button>
+              <button class="mc-btn tiny" id="btnAddServer">添加服务器</button>
+            </div>
+            <div class="ws-list" id="wsList">
+              <div class="list-empty">选择 Java 版本后显示该版本的世界与服务器</div>
+            </div>
           </div>
         </div>
       </div>
@@ -406,6 +427,7 @@
       <button class="icon-btn ghost" id="btnCloseLog">✕</button>
     </div>
   </div>
+  <div class="log-tabs" id="logInstances"></div>
   <pre class="log-body" id="logBody"></pre>
 </div>
 
